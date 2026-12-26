@@ -1,2 +1,2 @@
 # Beaker
-An open source AI research lab
+An AI model that can predict protein mutations in cells
