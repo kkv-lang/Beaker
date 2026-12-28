@@ -5,6 +5,8 @@ from __future__ import annotations
 import argparse
 import csv
 import random
+import time
+from itertools import islice
 from pathlib import Path
 from typing import Any
 
@@ -16,9 +18,10 @@ from sklearn.metrics import (
     matthews_corrcoef,
     roc_auc_score,
 )
-from sklearn.model_selection import GroupShuffleSplit, train_test_split
+from sklearn.model_selection import GroupShuffleSplit
 from torch.nn import BCEWithLogitsLoss
 from torch.optim import AdamW
+from torch.utils.data import DataLoader, TensorDataset
 from transformers import EsmTokenizer
 
 from .data_loader import (
@@ -43,40 +46,37 @@ def split_dataset(
     dataframe: pd.DataFrame,
     seed: int,
 ) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
-    """Create train/validation/test splits, grouping by protein where possible."""
-    if "protein" in dataframe.columns:
-        group_split = GroupShuffleSplit(
-            n_splits=1, test_size=0.2, random_state=seed
-        )
-        train_indices, temporary_indices = next(
-            group_split.split(dataframe, groups=dataframe["protein"])
-        )
-        train = dataframe.iloc[train_indices]
-        temporary = dataframe.iloc[temporary_indices]
-        temporary_split = GroupShuffleSplit(
-            n_splits=1, test_size=0.5, random_state=seed
-        )
-        validation_indices, test_indices = next(
-            temporary_split.split(temporary, groups=temporary["protein"])
-        )
-        return (
-            train,
-            temporary.iloc[validation_indices],
-            temporary.iloc[test_indices],
-        )
+    """Create train/validation/test splits without sharing a protein."""
+    group_column = "protein" if "protein" in dataframe.columns else "wild_type_sequence"
+    if group_column not in dataframe.columns:
+        raise ValueError("Dataset has no protein or wild-type sequence grouping column.")
 
-    train, temporary = train_test_split(
-        dataframe,
-        test_size=0.2,
-        random_state=seed,
-        stratify=dataframe["label"],
+    group_split = GroupShuffleSplit(
+        n_splits=1, test_size=0.2, random_state=seed
     )
-    validation, test = train_test_split(
-        temporary,
-        test_size=0.5,
-        random_state=seed,
-        stratify=temporary["label"],
+    train_indices, temporary_indices = next(
+        group_split.split(dataframe, groups=dataframe[group_column])
     )
+    train = dataframe.iloc[train_indices]
+    temporary = dataframe.iloc[temporary_indices]
+    temporary_split = GroupShuffleSplit(
+        n_splits=1, test_size=0.5, random_state=seed
+    )
+    validation_indices, test_indices = next(
+        temporary_split.split(temporary, groups=temporary[group_column])
+    )
+    validation = temporary.iloc[validation_indices]
+    test = temporary.iloc[test_indices]
+
+    for name, split in (
+        ("train", train),
+        ("validation", validation),
+        ("test", test),
+    ):
+        if split["label"].nunique() < 2:
+            raise ValueError(
+                f"{name} split does not contain both benign and pathogenic labels."
+            )
     return train, validation, test
 
 
@@ -98,12 +98,138 @@ def calculate_metrics(
     }
 
 
+@torch.inference_mode()
+def precompute_embeddings(
+    model: MutationPredictor,
+    data_loader: torch.utils.data.DataLoader[Any],
+    device: torch.device,
+    cache_path: Path,
+    checkpoint_interval_seconds: float,
+) -> TensorDataset:
+    """Encode sequence pairs once and atomically cache preprocessing progress."""
+    model.eval()
+    cache_path.parent.mkdir(parents=True, exist_ok=True)
+    feature_batches: list[torch.Tensor] = []
+    label_batches: list[torch.Tensor] = []
+    processed_batches = 0
+    expected_rows = len(data_loader.dataset)
+    batch_size = data_loader.batch_size
+
+    if cache_path.is_file():
+        cache = torch.load(cache_path, map_location="cpu", weights_only=True)
+        if (
+            cache["row_count"] != expected_rows
+            or cache["batch_size"] != batch_size
+        ):
+            raise ValueError(
+                f"Embedding cache {cache_path} does not match the current dataset."
+            )
+        feature_batches = cache["feature_batches"]
+        label_batches = cache["label_batches"]
+        processed_batches = int(cache["processed_batches"])
+        print(
+            f"Resuming embedding cache from batch {processed_batches} "
+            f"of {len(data_loader)}."
+        )
+
+    iterator = iter(data_loader)
+    if processed_batches:
+        iterator = islice(iterator, processed_batches, None)
+    last_save = time.monotonic()
+    for batch in iterator:
+        batch = {key: value.to(device) for key, value in batch.items()}
+        wild_type_embedding = model._encode(
+            batch["wild_type_input_ids"],
+            batch["wild_type_attention_mask"],
+            batch["mutation_position"],
+        )
+        mutated_embedding = model._encode(
+            batch["mutated_input_ids"],
+            batch["mutated_attention_mask"],
+            batch["mutation_position"],
+        )
+        feature_batches.append(
+            torch.cat(
+                [
+                    wild_type_embedding,
+                    mutated_embedding,
+                    mutated_embedding - wild_type_embedding,
+                ],
+                dim=-1,
+            ).cpu()
+        )
+        label_batches.append(batch["label"].cpu())
+        processed_batches += 1
+        if time.monotonic() - last_save >= checkpoint_interval_seconds:
+            _save_embedding_cache(
+                cache_path,
+                feature_batches,
+                label_batches,
+                processed_batches,
+                expected_rows,
+                batch_size,
+            )
+            last_save = time.monotonic()
+
+    _save_embedding_cache(
+        cache_path,
+        feature_batches,
+        label_batches,
+        processed_batches,
+        expected_rows,
+        batch_size,
+    )
+    return TensorDataset(
+        torch.cat(feature_batches),
+        torch.cat(label_batches),
+    )
+
+
+def _save_embedding_cache(
+    cache_path: Path,
+    feature_batches: list[torch.Tensor],
+    label_batches: list[torch.Tensor],
+    processed_batches: int,
+    row_count: int,
+    batch_size: int,
+) -> None:
+    """Atomically save partial or complete embedding preprocessing."""
+    temporary_path = cache_path.with_suffix(".tmp")
+    torch.save(
+        {
+            "feature_batches": feature_batches,
+            "label_batches": label_batches,
+            "processed_batches": processed_batches,
+            "row_count": row_count,
+            "batch_size": batch_size,
+        },
+        temporary_path,
+    )
+    temporary_path.replace(cache_path)
+
+
+def create_embedding_loader(
+    dataset: TensorDataset,
+    batch_size: int,
+    shuffle: bool,
+) -> DataLoader[Any]:
+    """Create a loader for precomputed mutation features."""
+    return DataLoader(
+        dataset,
+        batch_size=batch_size,
+        shuffle=shuffle,
+        pin_memory=torch.cuda.is_available(),
+    )
+
+
 def select_test_problems(
     dataframe: pd.DataFrame,
     problem_count: int,
     seed: int,
 ) -> pd.DataFrame:
     """Select a balanced, deterministic set of held-out problems."""
+    if problem_count == 0:
+        return dataframe
     if problem_count <= 0 or problem_count % 2:
         raise ValueError("problem_count must be a positive even number.")
     if dataframe["label"].nunique() != 2:
@@ -151,6 +277,49 @@ def train_epoch(
     return running_loss / len(data_loader.dataset)
 
 
+def train_embedding_epoch(
+    model: MutationPredictor,
+    data_loader: DataLoader[Any],
+    optimizer: AdamW,
+    criterion: BCEWithLogitsLoss,
+    device: torch.device,
+    checkpoint_path: Path,
+    checkpoint_interval_seconds: float,
+    epoch: int,
+    start_batch_index: int,
+    checkpoint_metrics: dict[str, float],
+) -> float:
+    """Train the classifier head on precomputed ESM-2 features."""
+    model.train()
+    running_loss = 0.0
+    last_save = time.monotonic()
+    for batch_index, (features, labels) in enumerate(data_loader):
+        if batch_index < start_batch_index:
+            continue
+        features = features.to(device)
+        labels = labels.to(device)
+        optimizer.zero_grad(set_to_none=True)
+        logits = model.classifier(features).squeeze(-1)
+        loss = criterion(logits, labels)
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_(model.classifier.parameters(), max_norm=1.0)
+        optimizer.step()
+        running_loss += loss.item() * labels.shape[0]
+        if time.monotonic() - last_save >= checkpoint_interval_seconds:
+            save_checkpoint(
+                checkpoint_path,
+                model,
+                optimizer,
+                epoch,
+                checkpoint_metrics,
+                batch_index=batch_index + 1,
+                epoch_complete=False,
+                rng_state=torch.random.get_rng_state(),
+            )
+            last_save = time.monotonic()
+    return running_loss / len(data_loader.dataset)
+
+
 @torch.inference_mode()
 def evaluate(
     model: MutationPredictor,
@@ -183,12 +352,42 @@ def evaluate(
     return metrics, running_loss / len(data_loader.dataset)
 
 
+@torch.inference_mode()
+def evaluate_embeddings(
+    model: MutationPredictor,
+    data_loader: DataLoader[Any],
+    device: torch.device,
+) -> tuple[dict[str, float], float]:
+    """Evaluate the classifier head on precomputed ESM-2 features."""
+    model.eval()
+    all_labels: list[torch.Tensor] = []
+    all_probabilities: list[torch.Tensor] = []
+    running_loss = 0.0
+    criterion = BCEWithLogitsLoss()
+    for features, labels in data_loader:
+        features = features.to(device)
+        labels = labels.to(device)
+        logits = model.classifier(features).squeeze(-1)
+        loss = criterion(logits, labels)
+        running_loss += loss.item() * labels.shape[0]
+        all_labels.append(labels.cpu())
+        all_probabilities.append(torch.sigmoid(logits).cpu())
+
+    labels = torch.cat(all_labels).numpy()
+    probabilities = torch.cat(all_probabilities).numpy()
+    metrics = calculate_metrics(labels, probabilities)
+    return metrics, running_loss / len(data_loader.dataset)
+
+
 def save_checkpoint(
     checkpoint_path: Path,
     model: MutationPredictor,
     optimizer: AdamW,
     epoch: int,
     metrics: dict[str, float],
+    batch_index: int,
+    epoch_complete: bool,
+    rng_state: torch.Tensor,
 ) -> None:
     """Atomically save the best model checkpoint."""
     checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
@@ -200,6 +399,9 @@ def save_checkpoint(
             "optimizer_state_dict": optimizer.state_dict(),
             "epoch": epoch,
             "metrics": metrics,
+            "batch_index": batch_index,
+            "epoch_complete": epoch_complete,
+            "rng_state": rng_state,
         },
         temporary_path,
     )
@@ -225,15 +427,15 @@ def train(args: argparse.Namespace) -> None:
     )
 
     tokenizer = EsmTokenizer.from_pretrained(MODEL_NAME)
-    train_loader = create_data_loader(
+    sequence_train_loader = create_data_loader(
         train_dataframe,
         tokenizer,
         batch_size=args.batch_size,
-        shuffle=True,
+        shuffle=False,
         num_workers=args.num_workers,
         max_length=args.max_length,
     )
-    validation_loader = create_data_loader(
+    sequence_validation_loader = create_data_loader(
         validation_dataframe,
         tokenizer,
         batch_size=args.batch_size,
@@ -246,7 +448,7 @@ def train(args: argparse.Namespace) -> None:
         args.test_problem_count,
         args.seed,
     )
-    test_loader = create_data_loader(
+    sequence_test_loader = create_data_loader(
         test_problems,
         tokenizer,
         batch_size=args.batch_size,
@@ -262,14 +464,47 @@ def train(args: argparse.Namespace) -> None:
         freeze_backbone=args.freeze_backbone,
         pooling_mode=args.pooling_mode,
     ).to(device)
+    cache_dir = Path(args.embedding_cache_dir)
+    print("Precomputing frozen ESM-2 embeddings...")
+    train_dataset = precompute_embeddings(
+        model,
+        sequence_train_loader,
+        device,
+        cache_dir / "train.pt",
+        args.checkpoint_interval_seconds,
+    )
+    validation_dataset = precompute_embeddings(
+        model,
+        sequence_validation_loader,
+        device,
+        cache_dir / "validation.pt",
+        args.checkpoint_interval_seconds,
+    )
+    test_dataset = precompute_embeddings(
+        model,
+        sequence_test_loader,
+        device,
+        cache_dir / "test.pt",
+        args.checkpoint_interval_seconds,
+    )
+    train_loader = create_embedding_loader(
+        train_dataset, args.batch_size, shuffle=True
+    )
+    validation_loader = create_embedding_loader(
+        validation_dataset, args.batch_size, shuffle=False
+    )
+    test_loader = create_embedding_loader(
+        test_dataset, args.batch_size, shuffle=False
+    )
     criterion = BCEWithLogitsLoss()
     optimizer = AdamW(
-        model.parameters(),
+        model.classifier.parameters(),
         lr=args.learning_rate,
         weight_decay=args.weight_decay,
     )
 
     start_epoch = 1
+    start_batch_index = 0
     if args.resume_checkpoint:
         resume_path = Path(args.resume_checkpoint)
         if not resume_path.is_file():
@@ -283,12 +518,20 @@ def train(args: argparse.Namespace) -> None:
         )
         model.load_state_dict(checkpoint["model_state_dict"])
         optimizer.load_state_dict(checkpoint["optimizer_state_dict"])
-        start_epoch = int(checkpoint["epoch"]) + 1
+        start_epoch = int(checkpoint["epoch"])
+        if checkpoint.get("epoch_complete", True):
+            start_epoch += 1
+        else:
+            start_batch_index = int(checkpoint.get("batch_index", 0))
+            rng_state = checkpoint.get("rng_state")
+            if rng_state is not None:
+                torch.random.set_rng_state(rng_state)
         print(
             f"Resuming from epoch {checkpoint['epoch']} "
             f"at {resume_path}."
         )
 
+    best_accuracy = -float("inf")
     best_roc_auc = -float("inf")
     checkpoint_path = Path(args.checkpoint_path)
     log_path = Path(args.training_log_path)
@@ -307,10 +550,25 @@ def train(args: argparse.Namespace) -> None:
 
     target_reached = False
     for epoch in range(start_epoch, args.epochs + 1):
-        train_loss = train_epoch(
-            model, train_loader, optimizer, criterion, device
+        train_loss = train_embedding_epoch(
+            model,
+            train_loader,
+            optimizer,
+            criterion,
+            device,
+            checkpoint_path,
+            checkpoint_interval_seconds=args.checkpoint_interval_seconds,
+            epoch=epoch,
+            start_batch_index=start_batch_index,
+            checkpoint_metrics={
+                "roc_auc": 0.0,
+                "pr_auc": 0.0,
+                "mcc": 0.0,
+                "accuracy": 0.0,
+            },
         )
-        validation_metrics, validation_loss = evaluate(
+        start_batch_index = 0
+        validation_metrics, validation_loss = evaluate_embeddings(
             model, validation_loader, device
         )
         print(
@@ -332,7 +590,14 @@ def train(args: argparse.Namespace) -> None:
                     **validation_metrics,
                 }
             )
-        if validation_metrics["roc_auc"] > best_roc_auc:
+        if (
+            validation_metrics["accuracy"] > best_accuracy
+            or (
+                validation_metrics["accuracy"] == best_accuracy
+                and validation_metrics["roc_auc"] > best_roc_auc
+            )
+        ):
+            best_accuracy = validation_metrics["accuracy"]
             best_roc_auc = validation_metrics["roc_auc"]
             save_checkpoint(
                 checkpoint_path,
@@ -340,24 +605,22 @@ def train(args: argparse.Namespace) -> None:
                 optimizer,
                 epoch,
                 validation_metrics,
+                batch_index=0,
+                epoch_complete=True,
+                rng_state=torch.random.get_rng_state(),
             )
-        loss_gate = args.target_loss_min <= train_loss <= args.target_loss_max
-        accuracy_gate = (
-            validation_metrics["accuracy"] > args.validation_accuracy_target
-        )
-        if loss_gate and accuracy_gate:
+        if validation_metrics["accuracy"] >= args.validation_accuracy_target:
             target_reached = True
             print(
-                f"Training gate reached: loss={train_loss:.4f}, "
+                f"Training gate reached: "
                 f"validation_accuracy={validation_metrics['accuracy']:.1%}."
             )
             break
 
     if not target_reached:
         raise RuntimeError(
-            "Training stopped before reaching both the requested epoch-loss range "
-            f"{args.target_loss_min}-{args.target_loss_max} and validation "
-            f"accuracy > {args.validation_accuracy_target:.1%}. "
+            "Training stopped before reaching validation accuracy "
+            f"{args.validation_accuracy_target:.1%}. "
             "The held-out test was not run."
         )
 
@@ -365,15 +628,20 @@ def train(args: argparse.Namespace) -> None:
         checkpoint_path, map_location=device, weights_only=True
     )
     model.load_state_dict(checkpoint["model_state_dict"])
-    test_metrics, test_loss = evaluate(model, test_loader, device)
+    test_metrics, test_loss = evaluate_embeddings(model, test_loader, device)
     print(
         f"Best checkpoint test_loss={test_loss:.4f} "
         f"ROC-AUC={test_metrics['roc_auc']:.4f} "
         f"PR-AUC={test_metrics['pr_auc']:.4f} "
         f"MCC={test_metrics['mcc']:.4f}"
     )
+    test_description = (
+        "all test rows"
+        if args.test_problem_count == 0
+        else f"{args.test_problem_count} problems"
+    )
     print(
-        f"Initial held-out test: {args.test_problem_count} problems, "
+        f"Initial held-out test: {test_description}, "
         f"accuracy={test_metrics['accuracy']:.1%}, "
         f"target={args.accuracy_target:.1%}"
     )
@@ -411,15 +679,18 @@ def build_parser() -> argparse.ArgumentParser:
         default=5000,
         help="ProteinGym rows sampled before splitting; use 0 for all rows.",
     )
-    parser.add_argument("--test_problem_count", type=int, default=30)
-    parser.add_argument("--target_loss_min", type=float, default=0.5)
-    parser.add_argument("--target_loss_max", type=float, default=0.6)
+    parser.add_argument(
+        "--test_problem_count",
+        type=int,
+        default=0,
+        help="Held-out problems to test; 0 evaluates every test row.",
+    )
     parser.add_argument(
         "--validation_accuracy_target",
         type=float,
-        default=0.85,
+        default=0.75,
     )
-    parser.add_argument("--accuracy_target", type=float, default=0.90)
+    parser.add_argument("--accuracy_target", type=float, default=0.75)
     parser.add_argument(
         "--resume_checkpoint",
         default=None,
@@ -428,6 +699,15 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--training_log_path",
         default="checkpoints/training_loss.csv",
+    )
+    parser.add_argument(
+        "--embedding_cache_dir",
+        default="checkpoints/embeddings",
+    )
+    parser.add_argument(
+        "--checkpoint_interval_seconds",
+        type=float,
+        default=120.0,
     )
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument(

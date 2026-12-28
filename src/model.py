@@ -100,6 +100,14 @@ class MutationPredictor(nn.Module):
             mutated_attention_mask,
             mutation_position,
         )
+        return self.forward_embeddings(wild_type_embedding, mutated_embedding)
+
+    def forward_embeddings(
+        self,
+        wild_type_embedding: torch.Tensor,
+        mutated_embedding: torch.Tensor,
+    ) -> torch.Tensor:
+        """Return classification logits from precomputed sequence embeddings."""
         difference = mutated_embedding - wild_type_embedding
         features = torch.cat(
             [wild_type_embedding, mutated_embedding, difference], dim=-1
