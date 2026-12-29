@@ -6,8 +6,8 @@ An AI model that can predict protein mutations in human cells
 The `src` package contains a modular PyTorch and Hugging Face pipeline:
 
 - `src/data_loader.py`: ProteinGym/CSV loading and mutation-centered ESM-2 tokenization
-- `src/model.py`: pretrained ESM-2 encoder, mean-pooled sequence representations,
-  and a trainable MLP classification head
+- `src/model.py`: pretrained ESM-2 encoder with a trainable MLP classification
+  head and mean- or mutation-site pooling
 - `src/train.py`: protein-grouped train/validation/test loop and best-validation
   checkpointing
 - `src/predict.py`: standalone FASTA/mutation inference
@@ -42,6 +42,31 @@ Use `--pooling_mode mutation` to instead extract the embedding at the mutation
 position.
 
 Run inference:
+
+```bash
+streamlit run app.py
+```
+
+The app accepts a candidate sequence with an optional wild-type reference and
+returns the sequence changes, ESM-2 embedding shifts, and pathogenicity
+probability. Without a reference, it explicitly marks comparison and scoring
+fields unavailable. Multi-record FASTA input is ranked by pathogenicity
+probability. `pred_reg` and conservation are reported as unavailable because
+the current checkpoint has no regression head and no MSA is supplied.
+
+The same structured output is available from the CLI:
+
+```bash
+python -m src.predict \
+  --candidate candidate.fasta \
+  --wild-type wild_type.fasta
+
+python -m src.predict \
+  --candidates-fasta candidates.fasta \
+  --wild-type wild_type.fasta
+```
+
+Legacy single-substitution inference remains supported:
 
 ```bash
 python -m src.predict \
