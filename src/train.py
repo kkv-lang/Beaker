@@ -283,19 +283,11 @@ def train_embedding_epoch(
     optimizer: AdamW,
     criterion: BCEWithLogitsLoss,
     device: torch.device,
-    checkpoint_path: Path,
-    checkpoint_interval_seconds: float,
-    epoch: int,
-    start_batch_index: int,
-    checkpoint_metrics: dict[str, float],
 ) -> float:
     """Train the classifier head on precomputed ESM-2 features."""
     model.train()
     running_loss = 0.0
-    last_save = time.monotonic()
-    for batch_index, (features, labels) in enumerate(data_loader):
-        if batch_index < start_batch_index:
-            continue
+    for features, labels in data_loader:
         features = features.to(device)
         labels = labels.to(device)
         optimizer.zero_grad(set_to_none=True)
@@ -305,18 +297,6 @@ def train_embedding_epoch(
         torch.nn.utils.clip_grad_norm_(model.classifier.parameters(), max_norm=1.0)
         optimizer.step()
         running_loss += loss.item() * labels.shape[0]
-        if time.monotonic() - last_save >= checkpoint_interval_seconds:
-            save_checkpoint(
-                checkpoint_path,
-                model,
-                optimizer,
-                epoch,
-                checkpoint_metrics,
-                batch_index=batch_index + 1,
-                epoch_complete=False,
-                rng_state=torch.random.get_rng_state(),
-            )
-            last_save = time.monotonic()
     return running_loss / len(data_loader.dataset)
 
 
@@ -389,7 +369,7 @@ def save_checkpoint(
     epoch_complete: bool,
     rng_state: torch.Tensor,
 ) -> None:
-    """Atomically save the best model checkpoint."""
+    """Atomically save a model and optimizer checkpoint."""
     checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
     temporary_path = checkpoint_path.with_suffix(".tmp")
     torch.save(
@@ -503,8 +483,8 @@ def train(args: argparse.Namespace) -> None:
         weight_decay=args.weight_decay,
     )
 
+    checkpoint_path = Path(args.checkpoint_path)
     start_epoch = 1
-    start_batch_index = 0
     if args.resume_checkpoint:
         resume_path = Path(args.resume_checkpoint)
         if not resume_path.is_file():
@@ -521,11 +501,6 @@ def train(args: argparse.Namespace) -> None:
         start_epoch = int(checkpoint["epoch"])
         if checkpoint.get("epoch_complete", True):
             start_epoch += 1
-        else:
-            start_batch_index = int(checkpoint.get("batch_index", 0))
-            rng_state = checkpoint.get("rng_state")
-            if rng_state is not None:
-                torch.random.set_rng_state(rng_state)
         print(
             f"Resuming from epoch {checkpoint['epoch']} "
             f"at {resume_path}."
@@ -533,7 +508,21 @@ def train(args: argparse.Namespace) -> None:
 
     best_accuracy = -float("inf")
     best_roc_auc = -float("inf")
-    checkpoint_path = Path(args.checkpoint_path)
+    if checkpoint_path.is_file():
+        best_checkpoint = torch.load(
+            checkpoint_path, map_location=device, weights_only=True
+        )
+        best_metrics = best_checkpoint.get("metrics", {})
+        best_accuracy = float(best_metrics.get("accuracy", best_accuracy))
+        best_roc_auc = float(best_metrics.get("roc_auc", best_roc_auc))
+
+    progress_checkpoint_path = (
+        Path(args.progress_checkpoint_path)
+        if args.progress_checkpoint_path
+        else checkpoint_path.with_name(
+            f"{checkpoint_path.stem}.resume{checkpoint_path.suffix}"
+        )
+    )
     log_path = Path(args.training_log_path)
     log_path.parent.mkdir(parents=True, exist_ok=True)
     training_log_fields = [
@@ -545,29 +534,31 @@ def train(args: argparse.Namespace) -> None:
         "mcc",
         "accuracy",
     ]
-    with log_path.open("w", newline="", encoding="utf-8") as log_file:
-        csv.DictWriter(log_file, fieldnames=training_log_fields).writeheader()
+    if not log_path.exists():
+        with log_path.open("w", newline="", encoding="utf-8") as log_file:
+            csv.DictWriter(
+                log_file,
+                fieldnames=training_log_fields,
+                lineterminator="\n",
+            ).writeheader()
 
     target_reached = False
-    for epoch in range(start_epoch, args.epochs + 1):
+    deadline = (
+        time.monotonic() + args.training_minutes * 60
+        if args.training_minutes > 0
+        else None
+    )
+    epoch = start_epoch
+    while epoch <= args.epochs or (
+        deadline is not None and time.monotonic() < deadline
+    ):
         train_loss = train_embedding_epoch(
             model,
             train_loader,
             optimizer,
             criterion,
             device,
-            checkpoint_path,
-            checkpoint_interval_seconds=args.checkpoint_interval_seconds,
-            epoch=epoch,
-            start_batch_index=start_batch_index,
-            checkpoint_metrics={
-                "roc_auc": 0.0,
-                "pr_auc": 0.0,
-                "mcc": 0.0,
-                "accuracy": 0.0,
-            },
         )
-        start_batch_index = 0
         validation_metrics, validation_loss = evaluate_embeddings(
             model, validation_loader, device
         )
@@ -581,7 +572,11 @@ def train(args: argparse.Namespace) -> None:
             f"accuracy={validation_metrics['accuracy']:.1%}"
         )
         with log_path.open("a", newline="", encoding="utf-8") as log_file:
-            writer = csv.DictWriter(log_file, fieldnames=training_log_fields)
+            writer = csv.DictWriter(
+                log_file,
+                fieldnames=training_log_fields,
+                lineterminator="\n",
+            )
             writer.writerow(
                 {
                     "epoch": epoch,
@@ -609,14 +604,37 @@ def train(args: argparse.Namespace) -> None:
                 epoch_complete=True,
                 rng_state=torch.random.get_rng_state(),
             )
-        if validation_metrics["accuracy"] >= args.validation_accuracy_target:
+        save_checkpoint(
+            progress_checkpoint_path,
+            model,
+            optimizer,
+            epoch,
+            validation_metrics,
+            batch_index=0,
+            epoch_complete=True,
+            rng_state=torch.random.get_rng_state(),
+        )
+        if deadline is not None and time.monotonic() >= deadline:
+            target_reached = True
+            print(
+                f"Training duration reached after epoch {epoch}."
+            )
+            break
+        if (
+            deadline is None
+            and validation_metrics["accuracy"] >= args.validation_accuracy_target
+        ):
             target_reached = True
             print(
                 f"Training gate reached: "
                 f"validation_accuracy={validation_metrics['accuracy']:.1%}."
             )
             break
+        epoch += 1
 
+    if not target_reached:
+        if deadline is not None and time.monotonic() >= deadline:
+            target_reached = True
     if not target_reached:
         raise RuntimeError(
             "Training stopped before reaching validation accuracy "
@@ -708,6 +726,17 @@ def build_parser() -> argparse.ArgumentParser:
         "--checkpoint_interval_seconds",
         type=float,
         default=120.0,
+    )
+    parser.add_argument(
+        "--progress_checkpoint_path",
+        default=None,
+        help="Separate latest-state checkpoint; defaults beside the best checkpoint.",
+    )
+    parser.add_argument(
+        "--training_minutes",
+        type=float,
+        default=0,
+        help="Train for this many minutes, then evaluate the best validation checkpoint.",
     )
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument(

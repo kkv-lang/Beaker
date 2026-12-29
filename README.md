@@ -8,8 +8,12 @@ The `src` package contains a modular PyTorch and Hugging Face pipeline:
 - `src/data_loader.py`: ProteinGym/CSV loading and mutation-centered ESM-2 tokenization
 - `src/model.py`: pretrained ESM-2 encoder, mean-pooled sequence representations,
   and a trainable MLP classification head
-- `src/train.py`: train/validation/test loop and highest ROC-AUC checkpointing
+- `src/train.py`: protein-grouped train/validation/test loop and best-validation
+  checkpointing
 - `src/predict.py`: standalone FASTA/mutation inference
+
+The current best validation model is saved at
+`checkpoints/proteingym_mutation_predictor.pt`.
 
 The ProteinGym clinical substitution benchmark is cloned under
 `data/ProteinGym`, and the 2,525 clinical CSV files are downloaded under
@@ -25,6 +29,12 @@ python -m src.train \
   --pooling_mode mean
 ```
 
+To continue from a checkpoint for a fixed training duration, add
+`--resume_checkpoint checkpoints/mutation_predictor.pt --training_minutes 10`.
+The trainer keeps the best validation checkpoint at `--checkpoint_path` and
+saves the latest completed-epoch model and optimizer state in a separate
+`.resume` checkpoint for interruption recovery.
+
 The default `mean` pooling follows the ProteinMutate-AI architecture vision:
 ESM-2 encodes the original and mutated proteins, the sequence embeddings are
 mean-pooled, and the MLP receives their concatenated embeddings and difference.
@@ -37,7 +47,7 @@ Run inference:
 python -m src.predict \
   --fasta sequence.fasta \
   --mutation A123V \
-  --checkpoint checkpoints/mutation_predictor.pt
+  --checkpoint checkpoints/proteingym_mutation_predictor.pt
 ```
 
 Updates going into Beaker 2.0
