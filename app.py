@@ -1,4 +1,4 @@
-"""Streamlit interface for structured protein-variant prediction."""
+"""Streamlit interface for structured protein-variant scoring."""
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ import pandas as pd
 import streamlit as st
 import torch
 
+from models.conservation import summarize_conservation
 from src.predict import ProteinVariantPredictor, read_fasta_records, read_fasta_sequence
 
 st.set_page_config(page_title="Protein Variant Predictor", layout="wide")
@@ -22,49 +23,64 @@ def load_predictor(checkpoint_path: str, device: str) -> ProteinVariantPredictor
 def main() -> None:
     st.title("Protein Variant Predictor")
     st.caption(
-        "Compare candidate protein sequences with a wild-type reference using "
-        "ESM-2 embeddings and the saved pathogenicity classifier."
+        "Compare protein sequences and score variants with the trained "
+        "ESM-2 classifier."
     )
-
-    checkpoint_path = st.text_input(
-        "Model checkpoint",
-        value="checkpoints/proteingym_mutation_predictor.pt",
-    )
-    device = "cuda" if torch.cuda.is_available() else "cpu"
-    mode = st.radio("Input mode", ("Single candidate", "Batch FASTA"), horizontal=True)
-    wild_type_input = st.text_area(
-        "Wild-type reference sequence (optional for a single candidate)",
-        height=140,
-        help="Paste an amino-acid sequence or a single-record FASTA.",
-    )
-
-    candidate_input = ""
-    candidate_file = None
-    if mode == "Single candidate":
-        candidate_input = st.text_area(
-            "Candidate sequence",
+    input_column, result_column = st.columns([1, 1])
+    with input_column:
+        checkpoint_path = st.text_input(
+            "Model checkpoint",
+            value="checkpoints/proteingym_mutation_predictor.pt",
+        )
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+        mode = st.radio(
+            "Input mode", ("Single candidate", "Batch FASTA"), horizontal=True
+        )
+        wild_type_input = st.text_area(
+            "Wild-type reference sequence (optional for a single candidate)",
             height=140,
             help="Paste an amino-acid sequence or a single-record FASTA.",
         )
-    else:
-        candidate_file = st.file_uploader(
-            "Candidate sequences (multi-record FASTA)",
-            type=("fa", "fasta", "faa", "txt"),
-        )
+        candidate_input = ""
+        candidate_file = None
+        if mode == "Single candidate":
+            candidate_input = st.text_area(
+                "Candidate sequence",
+                height=140,
+                help="Paste an amino-acid sequence or a single-record FASTA.",
+            )
+            if _sequence_length_hint(candidate_input) in range(1, 50):
+                st.caption(
+                    "Short sequence: fragments lack full-protein folding context, "
+                    "so this classifier's probability may be less reliable."
+                )
+            alignment_file = st.file_uploader(
+                "Optional conservation alignment (.a3m or .sto)",
+                type=("a3m", "sto"),
+                key="scoring_alignment",
+            )
+        else:
+            candidate_file = st.file_uploader(
+                "Candidate sequences (multi-record FASTA)",
+                type=("fa", "fasta", "faa", "txt"),
+                key="batch_candidates",
+            )
+            alignment_file = None
 
-    threshold = st.slider(
-        "Pathogenic classification threshold",
-        min_value=0.0,
-        max_value=1.0,
-        value=0.5,
-        step=0.01,
-    )
-    submitted = st.button("Score candidate", type="primary")
+        threshold = st.slider(
+            "Pathogenic classification threshold",
+            min_value=0.0,
+            max_value=1.0,
+            value=0.5,
+            step=0.01,
+        )
+        submitted = st.button("Score candidate", type="primary")
+
     if not submitted:
         return
-
     if not Path(checkpoint_path).is_file():
-        st.error(f"Checkpoint does not exist: {checkpoint_path}")
+        with result_column:
+            st.error(f"Checkpoint does not exist: {checkpoint_path}")
         return
 
     try:
@@ -77,30 +93,53 @@ def main() -> None:
         )
         if mode == "Single candidate":
             if not candidate_input.strip():
-                st.error("Enter a candidate amino-acid sequence.")
+                with result_column:
+                    st.error("Enter a candidate amino-acid sequence.")
                 return
             candidate_sequence = read_fasta_sequence(candidate_input)
             result = predictor.predict_candidate(
                 candidate_sequence, wild_type_sequence
             )
-            _display_single_result(result)
+            if alignment_file is not None and wild_type_sequence is not None:
+                alignment_text = alignment_file.getvalue().decode("utf-8")
+                result["conservation"] = summarize_conservation(
+                    alignment_text,
+                    Path(alignment_file.name).suffix,
+                    wild_type_sequence,
+                    result["changes"] or [],
+                )
+                result["conservation_status"] = (
+                    "calculated from the user-supplied alignment"
+                )
+            with result_column:
+                _display_single_result(
+                    result, wild_type_sequence, candidate_sequence
+                )
         else:
             if wild_type_sequence is None:
-                st.error("Batch ranking requires a wild-type reference sequence.")
+                with result_column:
+                    st.error("Batch ranking requires a wild-type reference sequence.")
                 return
             if candidate_file is None:
-                st.error("Upload a multi-record FASTA with candidate sequences.")
+                with result_column:
+                    st.error("Upload a multi-record FASTA with candidate sequences.")
                 return
             candidates = read_fasta_records(
                 candidate_file.getvalue().decode("utf-8")
             )
             result = predictor.predict_candidates(wild_type_sequence, candidates)
-            _display_batch_result(result)
+            with result_column:
+                _display_batch_result(result)
     except (ValueError, FileNotFoundError) as error:
-        st.error(str(error))
+        with result_column:
+            st.error(str(error))
 
 
-def _display_single_result(result: dict[str, object]) -> None:
+def _display_single_result(
+    result: dict[str, object],
+    wild_type_sequence: str | None,
+    candidate_sequence: str,
+) -> None:
     st.subheader("Prediction")
     status = (
         "Wild type"
@@ -108,6 +147,14 @@ def _display_single_result(result: dict[str, object]) -> None:
         else str(result["change_type"]).replace("_", " ").title()
     )
     st.write(f"**Comparison:** {status}")
+    if wild_type_sequence is not None:
+        st.write(
+            f"**Lengths:** wild type {result['wt_len']} aa; candidate "
+            f"{result['mut_len']} aa; change {result['length_change']:+} aa"
+        )
+        _display_mutation_context(
+            wild_type_sequence, candidate_sequence, result["changes"]
+        )
 
     first, second, third = st.columns(3)
     first.metric("ESM-2 L2 embedding shift", _format_metric(result["emb_l2_shift"]))
@@ -115,10 +162,9 @@ def _display_single_result(result: dict[str, object]) -> None:
         "ESM-2 cosine distance",
         _format_metric(result["emb_cosine_distance"]),
     )
-    probability = result["pred_cls_prob"]
     third.metric(
         "Pathogenic probability",
-        _format_metric(probability, percent=True),
+        _format_metric(result["pred_cls_prob"], percent=True),
     )
     if result["pred_cls_label"] is not None:
         st.write(
@@ -126,12 +172,54 @@ def _display_single_result(result: dict[str, object]) -> None:
             f"(threshold {result['pred_cls_threshold']:.2f})"
         )
     st.caption(str(result["pred_cls_status"]))
-
     if result["pred_reg"] is None:
         st.info(str(result["pred_reg_status"]))
-    if result["conservation"] is None:
+
+    conservation = result["conservation"]
+    if conservation is None:
         st.caption(str(result["conservation_status"]))
+    elif conservation["substitutions"]:
+        st.write("**Sequence conservation**")
+        st.dataframe(
+            pd.DataFrame(conservation["substitutions"]),
+            use_container_width=True,
+            hide_index=True,
+        )
     st.json(result)
+
+
+def _display_mutation_context(
+    wild_type_sequence: str,
+    candidate_sequence: str,
+    changes: object,
+) -> None:
+    if not isinstance(changes, list) or not changes:
+        return
+    if len(changes) == 1 and changes[0]["type"] == "substitution":
+        change = changes[0]
+        position = int(change["position"]) - 1
+        start = max(0, position - 5)
+        end = min(len(wild_type_sequence), position + 6)
+        before = wild_type_sequence[start:position]
+        after = candidate_sequence[position + 1 : end]
+        mutation = f"[{change['wild_type']}→{change['candidate']}]"
+        st.markdown(
+            f"**Mutation context:** `...{before}` **`{mutation}`** "
+            f"`{after}...`"
+        )
+        return
+    st.write("**Changes:**")
+    for change in changes:
+        if change["type"] == "substitution":
+            st.write(
+                f"Position {change['position']}: "
+                f"{change['wild_type']} → {change['candidate']}"
+            )
+        else:
+            st.write(
+                f"{str(change['type']).title()} after position "
+                f"{change.get('after_position', change.get('position', '?'))}"
+            )
 
 
 def _display_batch_result(result: dict[str, object]) -> None:
@@ -155,6 +243,14 @@ def _display_batch_result(result: dict[str, object]) -> None:
         "trained only on binary clinical labels."
     )
     st.json(result)
+
+
+def _sequence_length_hint(sequence_text: str) -> int:
+    return sum(
+        len(line.strip())
+        for line in sequence_text.splitlines()
+        if line.strip() and not line.lstrip().startswith(">")
+    )
 
 
 def _format_metric(value: object, percent: bool = False) -> str:

@@ -51,8 +51,9 @@ The app accepts a candidate sequence with an optional wild-type reference and
 returns the sequence changes, ESM-2 embedding shifts, and pathogenicity
 probability. Without a reference, it explicitly marks comparison and scoring
 fields unavailable. Multi-record FASTA input is ranked by pathogenicity
-probability. `pred_reg` and conservation are reported as unavailable because
-the current checkpoint has no regression head and no MSA is supplied.
+probability. `pred_reg` is unavailable because the current checkpoint has no
+regression head. Conservation is calculated when an A3M or Stockholm alignment
+is supplied; otherwise it is reported as unavailable.
 
 The same structured output is available from the CLI:
 
@@ -74,12 +75,4 @@ python -m src.predict \
   --mutation A123V \
   --checkpoint checkpoints/proteingym_mutation_predictor.pt
 ```
-
-Updates going into Beaker 2.0
-
-``` 
-We hope to combine Beaker 1.0 protein predictions with Google's AlphaFold 2.0 so it can display future protein structures along with protein predictions
-```
-
-
 
