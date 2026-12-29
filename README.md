@@ -1,5 +1,62 @@
 # Beaker
 
+## Copyright and licenses
+
+This project does **not** contain an explicit project-author copyright notice
+in the source files. The repository root carries the GNU General Public License
+v3.0, in [`LICENSE`](./LICENSE), and that license governs Beaker's code unless
+a file or directory states otherwise. No copyright owner should be inferred
+from the license text, and contributors should preserve any notice attached to
+their own contributions.
+
+The cloned ProteinGym repository is MIT-licensed. Its MIT notice and copyright
+are retained in [`ProteinGym/LICENSE`](./ProteinGym/LICENSE) and
+[`data/ProteinGym/LICENSE`](./data/ProteinGym/LICENSE). The ProteinGym
+repository requests citation of the [ProteinGym 2023 NeurIPS
+paper](https://proceedings.neurips.cc/paper_files/paper/2023/file/cac723e5ff29f65e3fcbb0739ae91bee-Paper-Datasets_and_Benchmarks.pdf)
+when used:
+
+```bibtex
+@inproceedings{notin2023proteingym,
+  title={ProteinGym: Large-Scale Benchmarks for Protein Fitness Prediction and Design},
+  author={Notin, Pascal and Kollasch, Aaron and Ritter, Daniel and van Niekerk, Lood and Paul, Steffanie and Spinner, Han and Rollins, Nathan and Shaw, Ada and Orenbuch, Rose and Weitzman, Ruben and Frazer, Jonathan and Dias, Mafalda and Franceschi, Dinko and Gal, Yarin and Marks, Debora},
+  booktitle={Advances in Neural Information Processing Systems},
+  volume={36},
+  pages={64331--64379},
+  year={2023},
+  publisher={Curran Associates, Inc.},
+  url={https://proceedings.neurips.cc/paper_files/paper/2023/file/cac723e5ff29f65e3fcbb0739ae91bee-Paper-Datasets_and_Benchmarks.pdf}
+}
+```
+
+Not every item inside the ProteinGym clone has the same terms:
+
+- **AIDO**: its code is covered by the
+  [GenBio AI Community License Agreement](./ProteinGym/proteingym/baselines/AIDO/LICENSE).
+  That agreement limits use to non-commercial purposes and requires its
+  attribution notice and a "Powered by GenBio AI" display for redistribution.
+- **PoET**: source code is MIT-licensed in
+  [`ProteinGym/proteingym/baselines/PoET/LICENSE`](./ProteinGym/proteingym/baselines/PoET/LICENSE).
+  Its model weights are separately described by the PoET README as
+  CC BY-NC-SA 4.0, academic-use-only. The weights are not MIT-licensed.
+- **kermut**: source code is MIT-licensed in
+  [`ProteinGym/proteingym/baselines/kermut/LICENSE`](./ProteinGym/proteingym/baselines/kermut/LICENSE).
+- Other vendored baseline code can carry per-file or per-directory notices.
+  Preserve those notices and review the applicable terms before redistributing
+  or using them commercially.
+
+The clinical and DMS benchmark files contain assembled and curated third-party
+data. The MIT license on the ProteinGym repository's code is not proof that
+every underlying assay, sequence annotation, model output, or source record has
+identical reuse terms. Review the original assay/source terms and any upstream
+database restrictions before commercial redistribution or publication.
+
+Beaker currently uses ProteinGym clinical CSV sequences and labels for model
+training and evaluation. It does not relicense that data, and this README does
+not claim that all upstream data is unrestricted. If you redistribute this
+project, retain all applicable license and attribution files, including nested
+third-party notices.
+
 Beaker compares protein variant sequences and estimates pathogenicity for
 supported single-amino-acid substitutions.
 
